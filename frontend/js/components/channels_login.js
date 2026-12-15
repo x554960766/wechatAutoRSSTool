@@ -85,7 +85,8 @@ const ChannelsLoginPage = {
                         <div style="font-size: 0.8rem; color: var(--text-muted); line-height: 1.5;">
                             1. 点击“启动助手”并允许添加/信任本地 CA 根证书。<br>
                             2. 启动后，在 PC/Mac 微信中打开任意视频号作者的个人主页。<br>
-                            3. 微信页面内会自动浮现【同步当前作者作品到系统】按钮，点击即可极速同步！
+                            3. 微信页面内会自动浮现【同步作品】（同步当前作者作品到系统）按钮，点击即可极速同步！<br>
+                            <span style="color: var(--text-secondary);">提示：新版微信（4.2.x）如未看到按钮，请先彻底退出微信（macOS 按 Command+Q）并重新打开微信以清除旧 LiteApp 缓存。</span>
                         </div>
                     </div>
                     
@@ -101,6 +102,9 @@ const ChannelsLoginPage = {
                         </button>
                         <button class="btn btn-secondary" onclick="ChannelsLoginPage.clearWechatCache()" id="btn-clear-cache" title="解决视频号页面打不开或 API 未初始化" style="font-size: 0.85rem; padding: 10px 14px; color: var(--error, #e53e3e); border-color: rgba(229, 62, 62, 0.3); display: flex; align-items: center; gap: 6px;">
                             🧹 清理缓存
+                        </button>
+                        <button class="btn btn-secondary" onclick="ChannelsLoginPage.showMissingButtonGuide()" id="btn-missing-btn-guide" title="新版微信看不到「同步作品」按钮排查步骤" style="font-size: 0.85rem; padding: 10px 14px; display: flex; align-items: center; gap: 6px;">
+                            ❓ 没看到同步按钮？
                         </button>
                     </div>
                 </div>
@@ -304,8 +308,24 @@ const ChannelsLoginPage = {
                 Toast.success('同步助手及系统代理已成功关闭');
             } else {
                 Toast.info('正在启动服务，请注意系统弹窗并允许证书安装...');
-                await API.channels.startProxy();
-                Toast.success('同步助手启动成功！已配置系统代理');
+                const res = await API.channels.startProxy();
+                if (res && res.cert_installed === false) {
+                    Toast.warning(res.warning || '代理已启动，但 CA 证书尚未受信任，请手动导入证书');
+                    this.showManualCertGuide(res.cert_path, res.warning);
+                } else {
+                    Toast.success('同步助手启动成功！已配置系统代理');
+                }
+                if (res && res.cache_cleanup) {
+                    const cc = res.cache_cleanup;
+                    if (cc.status === 'deferred' || cc.status === 'tcc_blocked') {
+                        Toast.warning(cc.message);
+                        if (res.cert_installed !== false) {
+                            this.showMissingButtonGuide(cc);
+                        }
+                    } else if (cc.status === 'evicted') {
+                        Toast.info(cc.message);
+                    }
+                }
             }
             await this.checkProxyStatus();
         } catch (err) {
@@ -326,9 +346,71 @@ const ChannelsLoginPage = {
             await this.checkProxyStatus();
         } catch (err) {
             Toast.error('安装证书失败: ' + err.message);
+            this.showManualCertGuide(err?.data?.cert_path, err?.message);
         } finally {
             if (installBtn) installBtn.disabled = false;
         }
+    },
+
+    showManualCertGuide(certPath = '', reason = '') {
+        const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const pathBlock = certPath
+            ? `<div style="margin:8px 0;padding:8px 10px;background:var(--bg-tertiary,#f5f5f7);border-radius:6px;font-family:monospace;font-size:12px;word-break:break-all;">证书本地路径: ${esc(certPath)}</div>`
+            : '';
+        Modal.open({
+            title: '🛡️ 手动安装 CA 根证书',
+            content: `
+                <div style="font-size:0.9rem;line-height:1.65;color:var(--text-secondary);">
+                    ${reason ? `<p style="color:var(--error,#d93025);margin-bottom:10px;">${esc(reason)}</p>` : ''}
+                    ${pathBlock}
+                    <p><strong>Windows 安装步骤：</strong></p>
+                    <ol style="padding-left:18px;margin:6px 0 12px;">
+                        <li>点击下方按钮下载 <code>ca.crt</code>（或直接双击上面的本地路径文件）。</li>
+                        <li>选择「安装证书」→「当前用户」→「将所有的证书都放入下列存储」→ 浏览选择「<strong>受信任的根证书颁发机构</strong>」。</li>
+                        <li>在系统安全警告弹窗中点击「是」，完成后重新点击刷新状态即可。</li>
+                    </ol>
+                    <p><strong>macOS 安装步骤：</strong>双击 <code>ca.crt</code> 导入「登录」钥匙串，并在「钥匙串访问」中将其信任设置改为「始终信任」。</p>
+                    <div style="margin-top:14px;">
+                        <a class="btn btn-primary" href="/api/channels/proxy/download-cert" download="ca.crt">⬇️ 下载 ca.crt 证书手动安装</a>
+                    </div>
+                </div>
+            `
+        });
+    },
+
+    showMissingButtonGuide(cacheCleanup = null) {
+        const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const alertHtml = cacheCleanup && cacheCleanup.message
+            ? `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(255,149,0,0.12);border:1px solid rgba(255,149,0,0.35);color:var(--text-primary);font-size:0.86rem;line-height:1.55;">
+                <strong>⚠️ 当前检测状态：</strong>${esc(cacheCleanup.message)}
+               </div>`
+            : '';
+        Modal.open({
+            title: '❓ 新版微信看不到【同步当前作者作品】按钮排查步骤',
+            content: `
+                <div style="font-size:0.88rem;line-height:1.65;color:var(--text-secondary);">
+                    ${alertHtml}
+                    <p style="margin:0 0 8px;">新版微信（4.2.x）默认启用 <strong>LiteApp</strong> 渲染，若按钮未出现请按顺序检查：</p>
+                    <ol style="padding-left:18px;margin:0 0 12px;">
+                        <li style="margin-bottom:6px;"><strong>确认服务与证书就绪：</strong>本页「同步助手」显示 <span style="color:#07c160;font-weight:600;">运行中</span> 且「CA 证书」显示 <span style="color:#07c160;font-weight:600;">已信任</span>。</li>
+                        <li style="margin-bottom:6px;">
+                            <strong>清除微信旧版 LiteApp 缓存（最常见）：</strong>
+                            <ul style="padding-left:16px;margin:4px 0;">
+                                <li><strong>macOS：</strong>先按 <code>Command + Q</code> 彻底退出微信 → 打开访达按 <code>Command + Shift + G</code> 前往 <code>~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium</code> → 移走或删除 <code>cache</code> 与 <code>web/profiles</code>。</li>
+                                <li><strong>Windows：</strong>右键系统托盘彻底退出微信（含后台 <code>WeChatAppEx</code> / <code>Weixin</code> 进程）→ 点击本页「🧹 清理缓存」或重启同步助手自动备份清理。</li>
+                            </ul>
+                        </li>
+                        <li style="margin-bottom:6px;"><strong>排查代理冲突：</strong>暂时退出 Clash / Surge / v2ray 等其他代理软件，避免微信流量绕过本地代理（<code>127.0.0.1:5202</code>）。</li>
+                        <li style="margin-bottom:6px;"><strong>重新进入作者主页：</strong>重启微信 → 打开视频号 → 点进<strong>任意作者个人主页</strong>，按钮会出现在操作区（<code>批量下载</code> / <code>同步作品</code>），若页面改版则 1 秒内会在<strong>右下角浮出绿色【同步当前作者作品】悬浮条</strong>。</li>
+                        <li><strong>终极兜底（关闭 4.2.x LiteApp 灰度）：</strong>彻底退出微信 → 找到微信数据目录最新修改的 <code>engineConfig.json</code>（先备份）→ 将 <code>featureSwitch.handleFinder</code> 改为 <code>false</code>（布尔值，不加引号）→ 保存并重开微信。</li>
+                    </ol>
+                    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+                        <button class="btn btn-secondary" onclick="Modal.close(); ChannelsLoginPage.clearWechatCache();">🧹 尝试一键清理缓存</button>
+                        <button class="btn btn-primary" onclick="Modal.close();">我知道了</button>
+                    </div>
+                </div>
+            `
+        });
     },
 
     async uninstallCert() {

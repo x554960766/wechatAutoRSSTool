@@ -29,6 +29,7 @@ def print(*args, **kwargs):
 CA_KEY_PATH = DATA_DIR / "ca.key"
 CA_CERT_PATH = DATA_DIR / "ca.crt"
 CERTS_DIR = DATA_DIR / "certs"
+_LAST_CERT_INSTALL_ERROR = ""
 # mitmproxy 的配置目录:复用我们已生成并已被系统信任的 CA,
 # 避免 mitmproxy 自己另生成一张未受信任的 CA(那会导致握手失败 → 页面疯狂重刷)。
 MITM_CONFDIR = DATA_DIR / "mitm"
@@ -255,11 +256,28 @@ def _delete_all_matching_mac_certs(common_name: str = "Channels Interceptor CA")
         pass
 
 
+def get_last_cert_install_error() -> str:
+    """Return the most recent human-readable CA certificate installation failure."""
+    return _LAST_CERT_INSTALL_ERROR
+
+
+def _is_windows_admin() -> bool:
+    """Return True when the current Windows process has administrator privileges."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def install_system_cert(ca_cert_path):
+    global _LAST_CERT_INSTALL_ERROR
+    _LAST_CERT_INSTALL_ERROR = ""
     if check_cert_trusted(force=True):
         return True
 
     if sys.platform == "darwin":
+        details = []
         # 1. 尝试直接安装至用户 Login 钥匙串
         try:
             keychain_path = os.path.expanduser("~/Library/Keychains/login.keychain-db")
@@ -268,43 +286,113 @@ def install_system_cert(ca_cert_path):
             res = subprocess.run([
                 "security", "add-trusted-cert",
                 "-r", "trustRoot",
+                "-p", "ssl",
                 "-k", keychain_path,
                 str(ca_cert_path)
-            ], capture_output=True, text=True, timeout=5)
+            ], capture_output=True, text=True, timeout=30)
             if res.returncode == 0 and check_cert_trusted(force=True):
                 return True
+            err_txt = (res.stderr or res.stdout or "").strip() if isinstance(getattr(res, "stderr", None), str) else ""
+            msg = f"login 钥匙串写入失败 (exit={res.returncode})" + (f": {err_txt}" if err_txt else "")
+            print(f"Login keychain installation note: {msg}")
+            details.append(msg)
         except Exception as e:
             print(f"Login keychain installation note: {e}")
+            details.append(str(e))
 
         # 2. 唤起系统提权弹窗安装至系统钥匙串 (/Library/Keychains/System.keychain)
         try:
             cert_str = str(ca_cert_path)
-            inner = f"/usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '{cert_str}'"
+            inner = f"/usr/bin/security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain '{cert_str}'"
             osa = f'do shell script "{inner}" with administrator privileges'
-            res = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=30)
+            res = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=45)
             if res.returncode == 0 and check_cert_trusted(force=True):
                 return True
+            err_txt = (res.stderr or res.stdout or "").strip() if isinstance(getattr(res, "stderr", None), str) else ""
+            msg = f"System 钥匙串提权失败 (exit={res.returncode})" + (f": {err_txt}" if err_txt else "")
+            print(f"System keychain osascript note: {msg}")
+            details.append(msg)
         except Exception as system_err:
             print(f"System keychain osascript failed: {system_err}")
+            details.append(str(system_err))
 
-        return check_cert_trusted(force=True)
+        if not check_cert_trusted(force=True):
+            detail_suffix = f"（{'；'.join(details)}）" if details else ""
+            _LAST_CERT_INSTALL_ERROR = (
+                f"macOS 钥匙串未能自动信任证书{detail_suffix}。"
+                f"请点击下方下载或双击 {ca_cert_path}，在「钥匙串访问」中设为「始终信任」。"
+            )
+            return False
+        return True
     elif sys.platform == "win32":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        system32 = os.path.join(system_root, "System32")
+        certutil = os.path.join(system32, "certutil.exe")
+        env = os.environ.copy()
+        env["PATH"] = f"{system32}{os.pathsep}{system_root}"
+
+        if _is_windows_admin():
+            try:
+                subprocess.run(
+                    [certutil, "-f", "-addstore", "root", str(ca_cert_path)],
+                    capture_output=True, env=env, cwd=system32, timeout=20
+                )
+                if check_cert_trusted(force=True):
+                    return True
+            except Exception as admin_err:
+                print(f"Admin LocalMachine certutil install failed: {admin_err}")
+
+        certutil_failed = False
         try:
-            system_root = os.environ.get("SystemRoot", r"C:\Windows")
-            system32 = os.path.join(system_root, "System32")
-            certutil = os.path.join(system32, "certutil.exe")
-            env = os.environ.copy()
-            env["PATH"] = f"{system32}{os.pathsep}{system_root}"
-            # 向 CurrentUser/Root 导入自签名 CA 时，Windows 会弹出系统安全警告提示用户确认
-            # 不设 CREATE_NO_WINDOW 确保安全弹窗可见，预留 45 秒供用户点击确定
-            subprocess.run(
+            res = subprocess.run(
                 [certutil, "-f", "-addstore", "-user", "root", str(ca_cert_path)],
                 capture_output=True, env=env, cwd=system32, timeout=45
             )
+            if check_cert_trusted(force=True):
+                return True
+            certutil_failed = True
+            if res.returncode != 0:
+                print(f"certutil exited with {res.returncode}")
+        except subprocess.TimeoutExpired:
+            _LAST_CERT_INSTALL_ERROR = (
+                f"Windows 证书安全确认弹窗等待超时（45秒）。请在系统弹窗中点击「是」，"
+                f"或手动双击 {ca_cert_path} 安装至「当前用户 -> 受信任的根证书颁发机构」。"
+            )
+            print(f"Failed to install Win cert: {_LAST_CERT_INSTALL_ERROR}")
             return check_cert_trusted(force=True)
         except Exception as e:
-            print(f"Failed to install Win cert: {e}")
-            return check_cert_trusted(force=True)
+            certutil_failed = True
+            print(f"Failed to install Win cert via certutil: {e}")
+
+        if certutil_failed:
+            ps_exe = os.path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")
+            if not os.path.exists(ps_exe):
+                ps_exe = "powershell"
+            ps_env = env.copy()
+            ps_env["WMT_CA_CERT"] = str(ca_cert_path)
+            try:
+                subprocess.run(
+                    [ps_exe, "-NoProfile", "-Command",
+                     "Import-Certificate -FilePath $env:WMT_CA_CERT -CertStoreLocation Cert:\\CurrentUser\\Root"],
+                    capture_output=True, env=ps_env, cwd=system32, timeout=45
+                )
+                if check_cert_trusted(force=True):
+                    return True
+            except subprocess.TimeoutExpired:
+                _LAST_CERT_INSTALL_ERROR = (
+                    f"Windows 证书安全确认弹窗等待超时（45秒）。请在系统弹窗中点击「是」，"
+                    f"或手动双击 {ca_cert_path} 安装至「当前用户 -> 受信任的根证书颁发机构」。"
+                )
+                print(f"Failed to install Win cert via PowerShell: {_LAST_CERT_INSTALL_ERROR}")
+                return check_cert_trusted(force=True)
+            except Exception as ps_err:
+                print(f"Failed to install Win cert via PowerShell: {ps_err}")
+
+        _LAST_CERT_INSTALL_ERROR = (
+            f"未能自动将 CA 证书安装到 Windows 根证书存储。请以管理员身份运行或手动双击 "
+            f"{ca_cert_path} 安装到「当前用户 -> 受信任的根证书颁发机构」。"
+        )
+        return check_cert_trusted(force=True)
     return False
 
 def uninstall_system_cert():
@@ -1846,6 +1934,7 @@ def _inject_liteapp_bootstrap(js_script: str) -> str:
         "src/utils.js",
         "src/components.js",
         "src/liteapp_runtime.js",
+        "src/profile.js",
         "src/automation.js",
     ]
     bootstrap = (
@@ -1873,7 +1962,7 @@ def _inject_liteapp_bootstrap(js_script: str) -> str:
         "next();return;"
         "}"
         "var s=document.createElement('script');"
-        "s.src=base+rel;s.async=false;"
+        "s.crossOrigin='anonymous';s.src=base+rel+'?t='+Date.now();s.async=false;"
         "s.onload=next;s.onerror=next;"
         "(document.head||document.documentElement).appendChild(s);"
         "}"
@@ -2573,6 +2662,9 @@ class ProxyManager:
         self.port = 5202
         self.last_error = None
         self._monitor_thread = None
+        self.last_cache_cleanup = None
+        self._cache_watch_stop = threading.Event()
+        self._cache_watch_thread = None
 
     @property
     def running(self):
@@ -2638,15 +2730,39 @@ class ProxyManager:
         cleanup_mitmproxy_logging_handlers()
 
         try:
-            # Windows 端若检测到微信未运行，启动代理前自动精确剔除过期 LiteApp/网页磁盘缓存（保留登录态）
-            if sys.platform == "win32":
-                try:
-                    from backend.channels import evict_windows_channels_cache_if_idle
-                    evicted = evict_windows_channels_cache_if_idle()
-                    if evicted:
-                        print(f"[Proxy] Windows 启动前已自动清理 {evicted} 个过期视频号缓存条目", flush=True)
-                except Exception as cache_ex:
-                    print(f"[Proxy] Windows 自动清缓存跳过: {cache_ex}", flush=True)
+            self._cache_watch_stop.set()
+            self._cache_watch_stop.clear()
+            # 启动代理前跨平台检查并备份移走过期 LiteApp/网页磁盘缓存（保留登录态）
+            try:
+                from backend.channels import prepare_channels_liteapp_cache, is_wechat_running
+                cache_res = prepare_channels_liteapp_cache()
+                self.last_cache_cleanup = cache_res
+                c_status = cache_res.get("status")
+                if c_status == "evicted":
+                    print(f"[Proxy] 启动前已自动备份移走 {cache_res.get('evicted', 0)} 个旧版视频号/LiteApp 缓存条目", flush=True)
+                elif c_status == "deferred":
+                    print(f"[Proxy] {cache_res.get('message')}", flush=True)
+                    def _watch_wechat_exit_and_clean_cache():
+                        for _ in range(300):
+                            if self._cache_watch_stop.wait(2.0):
+                                return
+                            if not is_wechat_running():
+                                try:
+                                    res2 = prepare_channels_liteapp_cache()
+                                    self.last_cache_cleanup = res2
+                                    print(f"[Proxy] 微信退出后缓存处理完成: {res2.get('status')} - {res2.get('message')}", flush=True)
+                                except Exception as ex2:
+                                    print(f"[Proxy] 微信退出后清缓存异常: {ex2}", flush=True)
+                                return
+                    self._cache_watch_thread = threading.Thread(
+                        target=_watch_wechat_exit_and_clean_cache,
+                        daemon=True,
+                    )
+                    self._cache_watch_thread.start()
+                elif c_status == "tcc_blocked":
+                    print(f"[Proxy] {cache_res.get('message')}", flush=True)
+            except Exception as cache_ex:
+                print(f"[Proxy] 自动清缓存跳过: {cache_ex}", flush=True)
 
             # 0. 准备证书与目录
             ensure_ca_certificates()
@@ -2779,6 +2895,7 @@ class ProxyManager:
             raise ex
 
     def stop(self):
+        self._cache_watch_stop.set()
         # 1. 首先无论如何优先还原系统代理，保障用户系统网络通畅
         try:
             set_system_proxy(False, port=self.port)
