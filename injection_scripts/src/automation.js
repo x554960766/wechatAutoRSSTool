@@ -179,7 +179,7 @@
       var pageNewCount = 0;
       for (var i = 0; i < raw.length; i++) {
         var o = raw[i];
-        if (!(o.objectDesc && o.objectDesc.mediaType === 4)) continue;
+        if (!(o.objectDesc && (o.objectDesc.mediaType === 4 || o.objectDesc.mediaType === 2))) continue;
         pageVideoCount++;
         if (knownSet && knownSet[o.id]) {
           // 已同步过的旧作品（包含置顶老视频），跳过不采，不阻断后续其他新作品
@@ -203,7 +203,7 @@
       }
       // 翻页终止判定：
       // 1. 达到单作者上限 (capped)
-      // 2. 本页包含视频但全为已知旧作品 (pageVideoCount > 0 && pageNewCount === 0)，说明已到达历史同步断点
+      // 2. 本页包含作品但全为已知旧作品 (pageVideoCount > 0 && pageNewCount === 0)，说明已到达历史同步断点
       if (capped || (pageVideoCount > 0 && pageNewCount === 0)) break;
       marker = (r.data && r.data.lastBuffer) || "";
       if (!marker || raw.length === 0) break; // 没有更多（以 lastBuffer 为主要翻页依据）
@@ -331,26 +331,118 @@
     }
   }
 
+  async function harvestCollection(bucket, label, fetcher) {
+    if (running) return;
+    running = true;
+    cancelled = false;
+    circuitFails = 0;
+    circuitOpen = false;
+
+    setPanel("running", "正在准备采集「" + label + "」…");
+    var t = 0;
+    while ((!WXU.API4 || typeof WXU.API4.finderGetInteractionedFeedList !== "function") && t < 60) {
+      await sleep(500);
+      t++;
+    }
+    if (!WXU.API4) {
+      finish("接口未就绪，请在微信里重新打开视频号页面后再试");
+      running = false;
+      return;
+    }
+
+    try {
+      var marker = "";
+      var page = 0;
+      var total = 0;
+      var maxPages = 15;
+      while (!cancelled && !circuitOpen && page < maxPages) {
+        page++;
+        setPanel("running", "正在采集「" + label + "」第 " + page + " 页…<br>已同步 " + total + " 条");
+        var r = await callWithRetry("collection_" + bucket, function () {
+          return fetcher(marker);
+        }, { bucket: bucket, page: page });
+        if (!r || r.errCode !== 0) {
+          noteFailure();
+          break;
+        }
+        var raw = (r.data && r.data.object) || [];
+        var items = raw.filter(function (o) {
+          return o && o.objectDesc && (o.objectDesc.mediaType === 4 || o.objectDesc.mediaType === 2);
+        });
+        if (items.length) {
+          await WXU.request({
+            method: "POST",
+            url: "/__wx_channels_api/collections-sync",
+            body: { bucket: bucket, feeds: items },
+          });
+          total += items.length;
+        }
+        marker = (r.data && r.data.lastBuffer) || "";
+        var cont = r.data && r.data.continueFlag;
+        if (!marker || raw.length === 0 || cont === 0) break;
+        await jitterSleep(PAGE_JITTER_MS);
+      }
+      if (circuitOpen) {
+        finish("接口连续异常已暂停 · 「" + label + "」已采集 " + total + " 条");
+      } else if (cancelled) {
+        finish("已停止 · 「" + label + "」已采集 " + total + " 条");
+      } else {
+        finish("完成 · 「" + label + "」共同步 " + total + " 条作品");
+      }
+    } catch (ex) {
+      finish("失败：" + (ex && ex.message ? ex.message : ex));
+    } finally {
+      running = false;
+    }
+  }
+
   // ---- 浮窗面板（触发按钮 + 进度 + 停止三态合一）----
   var $panel = null;
-  var BTN_STYLE = "border:0;border-radius:16px;padding:8px 14px;background:#07C160;color:#fff;font-size:13px;font-weight:600;cursor:pointer;";
+  var BTN_STYLE = "border:0;border-radius:16px;padding:7px 12px;background:#07C160;color:#fff;font-size:12px;font-weight:600;cursor:pointer;";
+  var SUB_BTN_STYLE = "border:1px solid rgba(255,255,255,0.18);border-radius:14px;padding:5px 9px;background:rgba(255,255,255,0.1);color:#fff;font-size:11px;cursor:pointer;";
 
   function ensurePanel() {
     if ($panel) return;
     $panel = document.createElement("div");
     $panel.style.cssText =
       "position:fixed;right:20px;bottom:20px;z-index:100000;background:rgba(30,30,35,0.95);" +
-      "color:#fff;padding:12px 14px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,0.35);" +
+      "color:#fff;padding:10px 12px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,0.35);" +
       "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;" +
-      "max-width:320px;min-width:180px;line-height:1.5;";
+      "max-width:340px;min-width:190px;line-height:1.5;";
     document.body.appendChild($panel);
   }
 
   function setPanel(state, msg) {
     ensurePanel();
     if (state === "idle") {
-      $panel.innerHTML = autoStatusHtml() + '<button id="wx-harvest-btn" style="' + BTN_STYLE + '">🔄 一键采集全部关注</button>';
+      $panel.innerHTML =
+        autoStatusHtml() +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+        '<button id="wx-harvest-btn" style="' + BTN_STYLE + '">🔄 采集全部关注</button>' +
+        '<button id="wx-harvest-liked" style="' + SUB_BTN_STYLE + '" title="采集我点赞的视频号作品">👍 点赞</button>' +
+        '<button id="wx-harvest-collected" style="' + SUB_BTN_STYLE + '" title="采集我收藏的视频号作品">⭐ 收藏</button>' +
+        '<button id="wx-harvest-history" style="' + SUB_BTN_STYLE + '" title="采集视频号观看历史">🕘 历史</button>' +
+        "</div>";
       $panel.querySelector("#wx-harvest-btn").onclick = harvestAll;
+      $panel.querySelector("#wx-harvest-liked").onclick = function () {
+        harvestCollection("liked", "我的点赞", function (buf) {
+          return WXU.API4.finderGetInteractionedFeedList({ tabFlag: 2, lastBuffer: buf });
+        });
+      };
+      $panel.querySelector("#wx-harvest-collected").onclick = function () {
+        harvestCollection("collected", "我的收藏", function (buf) {
+          return WXU.API4.finderGetInteractionedFeedList({ tabFlag: 1, lastBuffer: buf });
+        });
+      };
+      $panel.querySelector("#wx-harvest-history").onclick = function () {
+        if (!WXU.API4 || typeof WXU.API4.finderGetPlayHistory !== "function") {
+          finish("当前微信版本未暴露观看历史接口");
+          return;
+        }
+        harvestCollection("play_history", "观看历史", function (buf) {
+          return WXU.API4.finderGetPlayHistory({ lastBuffer: buf });
+        });
+      };
     } else if (state === "running") {
       $panel.innerHTML =
         '<div style="margin-bottom:8px;">' + msg + "</div>" +
@@ -373,15 +465,14 @@
   }
 
   // ---- 自动定时采集调度 ----
-  // 人工把视频号页面挂着，脚本随页面存活；这里定时检查配置 + 时间窗 + 间隔，到点自动跑 harvestAll。
   var LAST_RUN_KEY = "wx_harvest_last_run";
-  var INTERVAL_KEY = "wx_harvest_cur_interval_ms"; // 本周期随机抖动后的实际间隔(ms),打散固定钟点
-  var POLL_MS = 5 * 60 * 1000; // 每 5 分钟检查一次
-  var FIRST_TICK_MS = 30 * 1000; // 页面加载后 30s 先检查一次（便于刚开页就补跑到点任务）
-  var autoCfg = null; // 最近一次拉到的配置，仅用于 idle 态状态展示
+  var INTERVAL_KEY = "wx_harvest_cur_interval_ms";
+  var POLL_MS = 5 * 60 * 1000;
+  var FIRST_TICK_MS = 30 * 1000;
+  var autoCfg = null;
 
   function inWindow(hour, start, end) {
-    if (start === end) return true; // 整天
+    if (start === end) return true;
     if (start < end) return hour >= start && hour < end;
     return hour >= start || hour < end;
   }
@@ -412,7 +503,7 @@
   }
 
   async function tick() {
-    if (running) return; // 手动/上次自动仍在跑
+    if (running) return;
     var cfg;
     try {
       var ret = await WXU.request({ method: "GET", url: "/__wx_channels_api/harvest-config" });
@@ -437,7 +528,7 @@
       curInterval = pickIntervalMs(cfg);
       try { localStorage.setItem(INTERVAL_KEY, String(curInterval)); } catch (_) {}
     }
-    if (Date.now() - last < curInterval) return; // 还没到点
+    if (Date.now() - last < curInterval) return;
 
     await harvestAll();
     try {

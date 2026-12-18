@@ -196,8 +196,8 @@ def check_cert_trusted(force: bool = False):
                                 if "Number of trust settings" in lines[j]:
                                     match = re.search(r"Number of trust settings\s*:\s*(\d+)", lines[j])
                                     if match:
-                                        return True
-                            return True
+                                        return int(match.group(1)) > 0
+                            return False
                     return False
 
                 # 1. Check System-wide domain trust settings
@@ -331,6 +331,7 @@ def install_system_cert(ca_cert_path):
         env = os.environ.copy()
         env["PATH"] = f"{system32}{os.pathsep}{system_root}"
 
+        # 1. 管理员权限优先静默写入 LocalMachine\Root，避免系统安全弹窗阻塞
         if _is_windows_admin():
             try:
                 subprocess.run(
@@ -342,6 +343,7 @@ def install_system_cert(ca_cert_path):
             except Exception as admin_err:
                 print(f"Admin LocalMachine certutil install failed: {admin_err}")
 
+        # 2. 非管理员写入 CurrentUser\Root（Windows 会弹确认框，预留 45 秒供用户点击「是」）
         certutil_failed = False
         try:
             res = subprocess.run(
@@ -364,6 +366,7 @@ def install_system_cert(ca_cert_path):
             certutil_failed = True
             print(f"Failed to install Win cert via certutil: {e}")
 
+        # 3. 仅在 certutil 非超时失败时尝试 PowerShell Import-Certificate 回退
         if certutil_failed:
             ps_exe = os.path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")
             if not os.path.exists(ps_exe):
@@ -464,6 +467,7 @@ def uninstall_system_cert():
             return False
     return False
 
+
 def _parse_scutil_dict(cmd_input: str) -> dict:
     """运行 scutil 交互命令并解析 key : value 输出。"""
     out = subprocess.check_output(
@@ -483,7 +487,6 @@ def _parse_scutil_dict(cmd_input: str) -> dict:
 def get_active_mac_service():
     """获取 macOS 当前主网络服务名称（兼容 VPN utun* 与有线/Wi-Fi 切换）。"""
     try:
-        # 1. 优先通过 PrimaryService UUID 精准定位（避免 VPN utun 接口导致误判）
         services = set(get_all_mac_network_services())
         for state_key in ("State:/Network/Global/IPv4", "State:/Network/Global/IPv6"):
             try:
@@ -515,7 +518,6 @@ def get_active_mac_service():
                     if any(f"Device: {primary_iface}" in l for l in lines):
                         return service
 
-        # 2. 回退：从 scutil --nwi 的接口列表跳过 utun 等虚拟隧道匹配物理硬件端口
         nwi_out = subprocess.check_output(["scutil", "--nwi"], timeout=2).decode("utf-8")
         m_ifaces = re.search(r"Network interfaces:\s*(.+)", nwi_out)
         if m_ifaces:
@@ -632,9 +634,85 @@ def detect_upstream_proxy() -> str | None:
         except Exception:
             pass
 
+
     return None
 
 _original_mac_proxy_backup = {}
+
+
+def _proxy_backup_path() -> Path:
+    return Path(DATA_DIR) / "proxy_backup.json"
+
+
+def _save_proxy_backup(payload: dict):
+    path = _proxy_backup_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _load_proxy_backup():
+    path = _proxy_backup_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _clear_proxy_backup():
+    path = _proxy_backup_path()
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
 
 def set_mac_proxy(enabled, host="127.0.0.1", port=5202):
     global _original_socks_state, _original_mac_proxy_backup
@@ -644,10 +722,17 @@ def set_mac_proxy(enabled, host="127.0.0.1", port=5202):
         services.remove(active_service)
         services.insert(0, active_service)
 
+    persisted_backup = None if enabled else _load_proxy_backup()
+    backup_services = _original_mac_proxy_backup
+    if not enabled and not backup_services and isinstance(persisted_backup, dict) and persisted_backup.get("platform") == "darwin":
+        loaded_svcs = persisted_backup.get("services")
+        if isinstance(loaded_svcs, dict):
+            backup_services = loaded_svcs
+
     for service in services:
         try:
             if enabled:
-                # 备份原有 HTTP / HTTPS 代理配置，防止关闭时误杀用户的 VPN
+                # 备份原有 HTTP / HTTPS / PAC 代理配置，防止关闭时误杀用户的 VPN
                 if service not in _original_mac_proxy_backup:
                     info = {}
                     try:
@@ -668,42 +753,68 @@ def set_mac_proxy(enabled, host="127.0.0.1", port=5202):
                                 info["secure"] = (m_s.group(1), m_p.group(1))
                     except Exception:
                         pass
+                    try:
+                        pac_out = subprocess.check_output(["networksetup", "-getautoproxyurl", service], timeout=2, text=True)
+                        if "Enabled: Yes" in pac_out:
+                            m_u = re.search(r"URL:\s*(\S+)", pac_out)
+                            if m_u and m_u.group(1) not in ("(null)", ""):
+                                info["pac"] = m_u.group(1)
+                            subprocess.run(["networksetup", "-setautoproxystate", service, "off"], capture_output=True)
+                    except Exception:
+                        pass
                     _original_mac_proxy_backup[service] = info
-
-                # 检查并临时关闭 PAC 自动代理（防止 PAC 脚本覆盖）
-                try:
-                    pac_out = subprocess.check_output(["networksetup", "-getautoproxyurl", service], timeout=2, text=True)
-                    if "Enabled: Yes" in pac_out:
-                        _original_mac_proxy_backup.setdefault(service, {})["pac"] = True
-                        subprocess.run(["networksetup", "-setautoproxystate", service, "off"], capture_output=True)
-                except Exception:
-                    pass
+                else:
+                    try:
+                        pac_out = subprocess.check_output(["networksetup", "-getautoproxyurl", service], timeout=2, text=True)
+                        if "Enabled: Yes" in pac_out:
+                            subprocess.run(["networksetup", "-setautoproxystate", service, "off"], capture_output=True)
+                    except Exception:
+                        pass
 
                 # 设置 HTTP / HTTPS 代理至 5202
                 subprocess.run(["networksetup", "-setwebproxy", service, host, str(port)], check=True)
                 subprocess.run(["networksetup", "-setsecurewebproxy", service, host, str(port)], check=True)
             else:
                 # 关闭时：若原本开启了用户的 VPN 代理，则精准恢复，绝不切断用户的科学上网！
-                orig = _original_mac_proxy_backup.get(service, {})
+                orig = backup_services.get(service, {})
                 if "web" in orig:
-                    subprocess.run(["networksetup", "-setwebproxy", service, orig["web"][0], orig["web"][1]], check=True)
+                    subprocess.run(["networksetup", "-setwebproxy", service, str(orig["web"][0]), str(orig["web"][1])], check=True)
                     subprocess.run(["networksetup", "-setwebproxystate", service, "on"], check=True)
                 else:
                     subprocess.run(["networksetup", "-setwebproxystate", service, "off"], check=True)
 
                 if "secure" in orig:
-                    subprocess.run(["networksetup", "-setsecurewebproxy", service, orig["secure"][0], orig["secure"][1]], check=True)
+                    subprocess.run(["networksetup", "-setsecurewebproxy", service, str(orig["secure"][0]), str(orig["secure"][1])], check=True)
                     subprocess.run(["networksetup", "-setsecurewebproxystate", service, "on"], check=True)
                 else:
                     subprocess.run(["networksetup", "-setsecurewebproxystate", service, "off"], check=True)
 
                 if orig.get("pac"):
-                    try:
-                        subprocess.run(["networksetup", "-setautoproxystate", service, "on"], capture_output=True)
-                    except Exception:
-                        pass
+                    subprocess.run(["networksetup", "-setautoproxyurl", service, str(orig["pac"])], check=True)
+                    subprocess.run(["networksetup", "-setautoproxystate", service, "on"], check=True)
         except Exception as e:
             print(f"Error setting Mac proxy for {service} (enabled={enabled}): {e}")
+
+    if enabled:
+        if not _proxy_backup_path().exists():
+            try:
+                _save_proxy_backup({
+                    "platform": "darwin",
+                    "port": port,
+                    "pid": os.getpid(),
+                    "services": {
+                        k: {
+                            sk: list(sv) if isinstance(sv, tuple) else sv
+                            for sk, sv in v.items()
+                        }
+                        for k, v in _original_mac_proxy_backup.items()
+                    },
+                })
+            except Exception as ex:
+                print(f"Error persisting Mac proxy backup: {ex}")
+    else:
+        _original_mac_proxy_backup.clear()
+        _clear_proxy_backup()
 
 _original_windows_pac = None
 _original_win_proxy_backup = None
@@ -748,6 +859,19 @@ def set_windows_proxy(enabled, host="127.0.0.1", port=5202):
             except Exception:
                 pass
 
+            if not _proxy_backup_path().exists():
+                try:
+                    _save_proxy_backup({
+                        "platform": "win32",
+                        "port": port,
+                        "pid": os.getpid(),
+                        "proxy": list(_original_win_proxy_backup) if _original_win_proxy_backup else None,
+                        "override": _original_win_override_backup,
+                        "pac": _original_windows_pac,
+                    })
+                except Exception as ex:
+                    print(f"Error persisting Windows proxy backup: {ex}")
+
             winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
             winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}")
             # Ensure local and intranet addresses bypass the proxy to prevent local loops
@@ -755,6 +879,16 @@ def set_windows_proxy(enabled, host="127.0.0.1", port=5202):
             override_val = "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*"
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, override_val)
         else:
+            if _original_win_proxy_backup is None and _original_win_override_backup is None and _original_windows_pac is None:
+                persisted = _load_proxy_backup()
+                if isinstance(persisted, dict) and persisted.get("platform") == "win32":
+                    if isinstance(persisted.get("proxy"), (list, tuple)) and len(persisted["proxy"]) == 2:
+                        _original_win_proxy_backup = tuple(persisted["proxy"])
+                    if persisted.get("override") is not None:
+                        _original_win_override_backup = persisted.get("override")
+                    if persisted.get("pac") is not None:
+                        _original_windows_pac = persisted.get("pac")
+
             if _original_win_proxy_backup:
                 # 优雅还原用户原有的 VPN 代理设置
                 penable, pserver = _original_win_proxy_backup
@@ -778,6 +912,7 @@ def set_windows_proxy(enabled, host="127.0.0.1", port=5202):
                 except Exception:
                     pass
                 _original_windows_pac = None
+            _clear_proxy_backup()
         winreg.CloseKey(key)
         
         import ctypes
@@ -792,6 +927,22 @@ def set_system_proxy(enabled, port=5202):
         set_mac_proxy(enabled, port=port)
     elif sys.platform == "win32":
         set_windows_proxy(enabled, port=port)
+
+
+def recover_stale_system_proxy(port: int = 5202) -> bool:
+    """启动时检查是否存在上次异常退出残留的系统代理备份，若对应进程已退出则自动还原。"""
+    backup = _load_proxy_backup()
+    if not isinstance(backup, dict):
+        return False
+    if backup.get("platform") != sys.platform:
+        return False
+    pid = backup.get("pid")
+    if isinstance(pid, int) and (pid == os.getpid() or _is_pid_alive(pid)):
+        return False
+    target_port = int(backup.get("port") or port)
+    set_system_proxy(False, port=target_port)
+    print("[Proxy] 检测到上次异常退出残留的系统代理配置，已自动还原系统代理。")
+    return True
 
 
 # ── mitmproxy 拦截插件 (Interception Addon) ──────────────────────
@@ -838,7 +989,6 @@ class ChannelsAddon:
 
     def _serve_local_asset(self, flow, relpath):
         from mitmproxy import http
-        from pathlib import Path
         rel = relpath.lstrip("/").split("?", 1)[0]
         base = Path(_injection_base()).resolve()
         target = (base / rel).resolve()
@@ -867,16 +1017,18 @@ class ChannelsAddon:
         flask_port = os.environ.get("WECHAT_MP_PORT", "5200") or "5200"
         return f"http://127.0.0.1:{flask_port}{path}"
 
-    def _forward_to_flask(self, flow, url, fallback_fn=None):
+    def _forward_to_flask(self, flow, url, fallback_fn=None, method=None):
         import urllib.request
+        req_method = method or flow.request.method or "POST"
+        req_data = None if req_method.upper() == "GET" else flow.request.raw_content
         try:
             # 显式绕过系统代理，避免访问本地 Flask 服务时受环境代理变量干扰
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             req = urllib.request.Request(
                 url,
-                data=flow.request.raw_content,
+                data=req_data,
                 headers={"Content-Type": "application/json"},
-                method="POST",
+                method=req_method,
             )
             with opener.open(req, timeout=60) as r:
                 body = r.read()
@@ -912,6 +1064,9 @@ class ChannelsAddon:
     def request(self, flow):
         host = flow.request.pretty_host
         path = flow.request.path.split("?", 1)[0]
+
+        if host in TARGET_HOSTS:
+            print(f"[TARGET REQ] {flow.request.method} https://{host}{flow.request.path[:150]}", flush=True)
 
         if host == "res.wx.qq.com":
             if path.startswith("/__wx_channels_assets/"):
@@ -980,12 +1135,58 @@ class ChannelsAddon:
                 return
             if path == "/__wx_channels_api/profile":
                 try:
+                    raw_body = flow.request.raw_content
                     payload = json.loads(flow.request.get_text())
                     who = payload.get("username") or (payload.get("contact") or {}).get("id") or payload.get("id")
                     print(f"[FRONTEND PROFILE] {who}", flush=True)
+                    if raw_body:
+                        browse_url = self._flask_url("/api/channels/browse-history")
+                        def _bg_browse_record(body_bytes=raw_body, target_url=browse_url):
+                            try:
+                                import urllib.request
+                                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                                req = urllib.request.Request(
+                                    target_url,
+                                    data=body_bytes,
+                                    headers={"Content-Type": "application/json"},
+                                    method="POST",
+                                )
+                                with opener.open(req, timeout=5):
+                                    pass
+                            except Exception:
+                                try:
+                                    from backend.channels import record_browse_feed
+                                    record_browse_feed(json.loads(body_bytes.decode("utf-8")))
+                                except Exception:
+                                    pass
+                        threading.Thread(target=_bg_browse_record, daemon=True).start()
                 except Exception:
                     pass
                 self._local_json(flow, 200, b'{"success":true}')
+                return
+            if path == "/__wx_channels_api/browse-record":
+                self._forward_to_flask(flow, self._flask_url("/api/channels/browse-history"))
+                return
+            if path == "/__wx_channels_api/heartbeat":
+                def _local_hb_fallback(f):
+                    from backend.channels import save_channels_heartbeat
+                    payload = json.loads(f.request.get_text() or "{}")
+                    save_channels_heartbeat(payload)
+                    self._local_json(f, 200, b'{"code":0,"success":true}')
+                self._forward_to_flask(flow, self._flask_url("/api/channels/heartbeat"), fallback_fn=_local_hb_fallback)
+                return
+            if path == "/__wx_channels_api/downloaded-ids":
+                def _local_dl_ids_fallback(f):
+                    from backend.channels import get_downloaded_work_ids
+                    body = json.dumps({"code": 0, "data": get_downloaded_work_ids()}, ensure_ascii=False).encode("utf-8")
+                    self._local_json(f, 200, body)
+                self._forward_to_flask(flow, self._flask_url("/api/channels/downloaded-ids"), fallback_fn=_local_dl_ids_fallback, method="GET")
+                return
+            if path == "/__wx_channels_api/queue-enqueue":
+                self._forward_to_flask(flow, self._flask_url("/api/channels/queue/enqueue"))
+                return
+            if path == "/__wx_channels_api/collections-sync":
+                self._forward_to_flask(flow, self._flask_url("/api/channels/collections/sync"))
                 return
             if path == "/__wx_channels_api/synced-usernames":
                 # 返回已同步过作品的作者 username 列表，供「一键采集全部关注」断点续采跳过。
@@ -1171,7 +1372,7 @@ class ChannelsAddon:
                 src_path = (parsed.path or "").rstrip("/")
                 if src_path == "/mp/profile_ext":
                     biz_source = "profile_ext"
-                elif src_path == "/s":
+                elif src_path in ("/s", "/mp/jsmonitor", "/mp/getappmsgext", "/mp/wapcommreport") or src_path.startswith("/s/"):
                     biz_source = "article"
                 else:
                     biz_source = "other"
@@ -1198,6 +1399,7 @@ class ChannelsAddon:
                             "biz_source": biz_source,
                             "cookie_str": cookie_str,
                             "user_agent": user_agent,
+                            "src_path": src_path,
                             "nickname": "动态微信凭证",
                             "save_time": time.time(),
                         }
@@ -1206,7 +1408,7 @@ class ChannelsAddon:
                                 saved_acc = account_pool.add_or_update(payload)
                                 if saved_acc:
                                     from backend.cred_redact import mask_secret
-                                    print(f"[MITM Captured Credential] src={payload['biz_source']} uin={mask_secret(payload['uin'], 4)} biz={(payload['biz'] or '')[:10]} token={mask_secret(payload['token'], 6)} keylen={len(payload['key'] or '')} ptlen={len(payload['pass_ticket'] or '')}", flush=True)
+                                    print(f"[MITM Captured Credential] src={payload['biz_source']} path={payload.get('src_path')} uin={mask_secret(payload['uin'], 4)} biz={(payload['biz'] or '')[:10]} token={mask_secret(payload['token'], 6)} keylen={len(payload['key'] or '')} ptlen={len(payload['pass_ticket'] or '')}", flush=True)
                             except Exception as ex:
                                 print(f"[AccountPool Async Save Error] {ex}", flush=True)
                         threading.Thread(target=_bg_save_cred, args=(cred_payload,), daemon=True).start()
@@ -1478,20 +1680,25 @@ class ChannelsAddon:
                     m_biz = re.search(r'(?:var\s+biz\s*=\s*|window\.biz\s*=\s*|__biz=)"?([^"&\'\s]+)"?', html)
                     m_token = re.search(r'(?:var\s+appmsg_token\s*=\s*|window\.appmsg_token\s*=\s*|appmsg_token=)"?([^"&\'\s]+)"?', html)
                     m_nick = re.search(r'(?:var\s+nickname\s*=\s*|window\.nickname\s*=\s*)"([^"\r\n]+)"', html)
+                    m_author_id = re.search(r'(?:["\']?author_id["\']?\s*[:=]\s*["\']|getXmlValue\([\'"]author_id\.DATA[\'"]\)\s*:\s*[\'"]|authorId\s*[:=]\s*["\'])([^"\'<>\s]+)', html)
                     sniffed_biz = m_biz.group(1) if m_biz else ""
                     sniffed_token = m_token.group(1) if m_token else ""
                     sniffed_nick = m_nick.group(1) if m_nick else ""
+                    sniffed_author_id = m_author_id.group(1) if m_author_id else ""
                     if sniffed_biz:
                         from backend.account_pool import account_pool, AccountPool
                         if AccountPool._is_favorite_biz(sniffed_biz):
                             account_pool.add_or_update({
                                 "biz": sniffed_biz,
                                 "appmsg_token": sniffed_token,
+                                "author_id": sniffed_author_id,
                                 "nickname": sniffed_nick or "动态微信凭证",
                                 "biz_name": sniffed_nick,
                                 "biz_source": "article",
                                 "save_time": time.time(),
                             })
+                            if sniffed_author_id:
+                                print(f"[Proxy HTML Sniff] 捕获到原创文章 author_id={sniffed_author_id} for biz={sniffed_biz}", flush=True)
             except Exception as ex_sniff:
                 print(f"[Proxy HTML Sniff Error] {ex_sniff}", flush=True)
         else:
@@ -1540,8 +1747,7 @@ def _pick_best_spec(spec_list, coding_format=None):
     """从规格列表中挑选最高规格条目；可按 codingFormat(1=H264, 2=H265) 过滤。"""
     candidates = [s for s in (spec_list or []) if isinstance(s, dict) and s.get("fileFormat")]
     if coding_format is not None:
-        filtered = [s for s in candidates if s.get("codingFormat") == coding_format]
-        candidates = filtered
+        candidates = [s for s in candidates if s.get("codingFormat") == coding_format]
     if not candidates:
         return None
     return max(candidates, key=_spec_sort_key)
@@ -1562,7 +1768,7 @@ def _extract_feed_title(feed: dict) -> str:
 
 def save_synced_feeds(username, feeds):
     import urllib.parse
-    from backend.config import load_json, save_json, get_settings
+    from backend.config import load_json, save_json
     from backend.channels import CHANNELS_FEEDS_FILE, CHANNELS_FAVORITES_FILE, FEEDS_LOCK
 
     if not username or not feeds:
@@ -1608,6 +1814,7 @@ def save_synced_feeds(username, feeds):
         if not found_fav:
             for fav in favs:
                 if fav.get("username") == nickname or fav.get("nickname") == nickname:
+                    # Upgrade this placeholder favorite to the real username!
                     fav["username"] = username
                     if head_img_url:
                         fav["head_img_url"] = head_img_url
@@ -1616,6 +1823,7 @@ def save_synced_feeds(username, feeds):
                     found_fav = True
                     break
 
+        # If still not found, append a new favorite
         if not found_fav:
             favs.append({
                 "username": username,
@@ -1629,6 +1837,7 @@ def save_synced_feeds(username, feeds):
         # 2. Update/Merge Feeds DB
         feeds_db = load_json(CHANNELS_FEEDS_FILE, {})
 
+        # If there are old feeds saved under the nickname (placeholder), move/merge them
         old_feeds = []
         if nickname in feeds_db and nickname != username:
             old_feeds = feeds_db.pop(nickname)
@@ -1636,6 +1845,7 @@ def save_synced_feeds(username, feeds):
         if username not in feeds_db:
             feeds_db[username] = []
 
+        # Append old feeds if they are not already in the real list
         existing_ids = {item.get("id") for item in feeds_db[username] if item.get("id")}
         for of in old_feeds:
             of_id = of.get("id")
@@ -1646,80 +1856,126 @@ def save_synced_feeds(username, feeds):
         new_needs_upload = 0
         for feed in feeds:
             feed_type = feed.get("type")
-            media_type_code = (feed.get("objectDesc") or {}).get("mediaType")
+            object_desc = feed.get("objectDesc") or {}
+            media_type_code = object_desc.get("mediaType")
+            is_picture = feed_type == "picture" or media_type_code == 2
             is_video = feed_type == "media" or media_type_code == 4
-            if not is_video:
-                continue  # Sync videos only
+            if not is_video and not is_picture:
+                continue
 
             feed_id = feed.get("id")
             if not feed_id:
                 continue
 
-            object_desc = feed.get("objectDesc") or {}
             media_list = object_desc.get("media") or []
 
             description = _extract_feed_title(feed)
             createtime = str(feed.get("createtime", 0))
 
-            if media_list:
-                media = media_list[0]
-                video_url = (media.get("url") or "") + (media.get("urlToken") or "")
-                cover_url = media.get("coverUrl") or ""
-                decode_key = media.get("decodeKey") or feed.get("key") or ""
-                spec_list = media.get("spec") or []
+            if is_picture:
+                pic_urls = []
+                if media_list:
+                    for m_it in media_list:
+                        if isinstance(m_it, dict) and m_it.get("url"):
+                            pic_urls.append((m_it.get("url") or "") + (m_it.get("urlToken") or ""))
+                elif isinstance(feed.get("files"), list):
+                    for m_it in feed["files"]:
+                        if isinstance(m_it, str) and m_it.strip():
+                            pic_urls.append(m_it.strip())
+                        elif isinstance(m_it, dict) and m_it.get("url"):
+                            pic_urls.append((m_it.get("url") or "") + (m_it.get("urlToken") or ""))
+                cover_url = (media_list[0].get("coverUrl") if media_list else None) or feed.get("cover_url") or (pic_urls[0] if pic_urls else "")
+                music_info = object_desc.get("musicInfo") if isinstance(object_desc.get("musicInfo"), dict) else {}
+                bgm_url = (feed.get("bgm") or {}).get("url") if isinstance(feed.get("bgm"), dict) else (feed.get("bgm_url") or music_info.get("musicPlayUrl") or "")
+                item = {
+                    "id": feed_id,
+                    "media_type": "picture",
+                    "description": description,
+                    "cover_url": cover_url,
+                    "video_url": "",
+                    "video_url_h264": "",
+                    "video_url_h265": "",
+                    "files": pic_urls,
+                    "bgm_url": bgm_url,
+                    "createtime": createtime,
+                    "decode_key": "",
+                    "nickname": (feed.get("contact") or {}).get("nickname") or nickname,
+                    "like_count": feed.get("likeCount", 0),
+                    "comment_count": feed.get("commentCount", 0),
+                    "forward_count": feed.get("forwardCount", 0),
+                    "fav_count": feed.get("favCount", 0),
+                }
             else:
-                video_url = feed.get("url") or ""
-                cover_url = feed.get("cover_url") or ""
-                decode_key = feed.get("key") or ""
-                spec_list = feed.get("spec") or []
+                if media_list:
+                    media = media_list[0]
+                    video_url = (media.get("url") or "") + (media.get("urlToken") or "")
+                    cover_url = media.get("coverUrl") or ""
+                    decode_key = media.get("decodeKey") or feed.get("key") or ""
+                    spec_list = media.get("spec") or []
+                else:
+                    media = {}
+                    video_url = feed.get("url") or ""
+                    cover_url = feed.get("cover_url") or ""
+                    decode_key = feed.get("key") or ""
+                    spec_list = feed.get("spec") or []
 
-            # Pick highest spec per coding format (falling back to overall highest spec)
-            video_url_h264 = ""
-            video_url_h265 = ""
-            if spec_list and video_url:
-                best_h265 = _pick_best_spec(spec_list, coding_format=2)
-                best_h264 = _pick_best_spec(spec_list, coding_format=1)
-                best_any = _pick_best_spec(spec_list, coding_format=None)
-                sep = "&" if "?" in video_url else "?"
-                if best_h265:
-                    video_url_h265 = f"{video_url}{sep}X-snsvideoflag={best_h265['fileFormat']}"
-                elif best_any:
-                    video_url_h265 = f"{video_url}{sep}X-snsvideoflag={best_any['fileFormat']}"
-                if best_h264:
-                    video_url_h264 = f"{video_url}{sep}X-snsvideoflag={best_h264['fileFormat']}"
-                elif best_any:
-                    video_url_h264 = f"{video_url}{sep}X-snsvideoflag={best_any['fileFormat']}"
-            else:
-                video_url_h264 = video_url
-                video_url_h265 = video_url
+                # Pick highest spec per coding format (falling back to overall highest spec)
+                video_url_h264 = ""
+                video_url_h265 = ""
+                if spec_list and video_url:
+                    best_h265 = _pick_best_spec(spec_list, coding_format=2)
+                    best_h264 = _pick_best_spec(spec_list, coding_format=1)
+                    best_any = _pick_best_spec(spec_list, coding_format=None)
+                    sep = "&" if "?" in video_url else "?"
+                    if best_h265:
+                        video_url_h265 = f"{video_url}{sep}X-snsvideoflag={best_h265['fileFormat']}"
+                    elif best_any:
+                        video_url_h265 = f"{video_url}{sep}X-snsvideoflag={best_any['fileFormat']}"
+                    if best_h264:
+                        video_url_h264 = f"{video_url}{sep}X-snsvideoflag={best_h264['fileFormat']}"
+                    elif best_any:
+                        video_url_h264 = f"{video_url}{sep}X-snsvideoflag={best_any['fileFormat']}"
+                else:
+                    video_url_h264 = video_url
+                    video_url_h265 = video_url
 
-            item = {
-                "id": feed_id,
-                "description": description,
-                "cover_url": cover_url,
-                "video_url": video_url,
-                "video_url_h264": video_url_h264,
-                "video_url_h265": video_url_h265,
-                "createtime": createtime,
-                "decode_key": decode_key,
-                "nickname": (feed.get("contact") or {}).get("nickname") or nickname,
-                "like_count": feed.get("likeCount", 0),
-                "comment_count": feed.get("commentCount", 0),
-                "forward_count": feed.get("forwardCount", 0),
-                "fav_count": feed.get("favCount", 0),
-            }
-            if spec_list:
-                item["specs"] = [
-                    {
-                        "file_format": s.get("fileFormat"),
-                        "width": s.get("width", 0),
-                        "height": s.get("height", 0),
-                        "bitrate": s.get("videoBitrate") or s.get("bitrate") or 0,
-                        "coding_format": s.get("codingFormat", 0),
-                        "level_order": s.get("levelOrder", 0),
-                    }
-                    for s in spec_list if isinstance(s, dict) and s.get("fileFormat")
-                ]
+                width = int(media.get("width") or (spec_list[0].get("width") if spec_list else 0) or 0)
+                height = int(media.get("height") or (spec_list[0].get("height") if spec_list else 0) or 0)
+                loc_obj = object_desc.get("location") if isinstance(object_desc.get("location"), dict) else {}
+                item = {
+                    "id": feed_id,
+                    "media_type": "video",
+                    "description": description,
+                    "cover_url": cover_url,
+                    "video_url": video_url,
+                    "video_url_h264": video_url_h264,
+                    "video_url_h265": video_url_h265,
+                    "createtime": createtime,
+                    "decode_key": decode_key,
+                    "nickname": (feed.get("contact") or {}).get("nickname") or nickname,
+                    "duration_ms": int(media.get("videoPlayLen") or feed.get("duration") or 0),
+                    "width": width,
+                    "height": height,
+                    "resolution": f"{width}x{height}" if width > 0 and height > 0 else "",
+                    "file_size": int(media.get("fileSize") or feed.get("size") or 0),
+                    "location": str(loc_obj.get("poiName") or loc_obj.get("city") or ""),
+                    "like_count": feed.get("likeCount", 0),
+                    "comment_count": feed.get("commentCount", 0),
+                    "forward_count": feed.get("forwardCount", 0),
+                    "fav_count": feed.get("favCount", 0),
+                }
+                if spec_list:
+                    item["specs"] = [
+                        {
+                            "file_format": s.get("fileFormat"),
+                            "width": s.get("width", 0),
+                            "height": s.get("height", 0),
+                            "bitrate": s.get("videoBitrate") or s.get("bitrate") or 0,
+                            "coding_format": s.get("codingFormat", 0),
+                            "level_order": s.get("levelOrder", 0),
+                        }
+                        for s in spec_list if isinstance(s, dict) and s.get("fileFormat")
+                    ]
 
             found = False
             for ex_item in feeds_db[username]:
@@ -2663,6 +2919,8 @@ class ProxyManager:
         self.last_error = None
         self._monitor_thread = None
         self.last_cache_cleanup = None
+        self.last_liteapp_config = None
+        self.upstream_proxy = None
         self._cache_watch_stop = threading.Event()
         self._cache_watch_thread = None
 
@@ -2732,37 +2990,59 @@ class ProxyManager:
         try:
             self._cache_watch_stop.set()
             self._cache_watch_stop.clear()
-            # 启动代理前跨平台检查并备份移走过期 LiteApp/网页磁盘缓存（保留登录态）
+            # 清理闲置微信的过期 LiteApp/网页脚本缓存（保留登录凭证与 Cookie），并自检 engineConfig.json 灰度开关
             try:
-                from backend.channels import prepare_channels_liteapp_cache, is_wechat_running
+                from backend.channels import (
+                    prepare_channels_liteapp_cache,
+                    patch_channels_liteapp_config,
+                    is_wechat_running,
+                )
                 cache_res = prepare_channels_liteapp_cache()
                 self.last_cache_cleanup = cache_res
                 c_status = cache_res.get("status")
                 if c_status == "evicted":
                     print(f"[Proxy] 启动前已自动备份移走 {cache_res.get('evicted', 0)} 个旧版视频号/LiteApp 缓存条目", flush=True)
-                elif c_status == "deferred":
+                elif c_status in ("deferred", "tcc_blocked"):
                     print(f"[Proxy] {cache_res.get('message')}", flush=True)
+
+                liteapp_res = patch_channels_liteapp_config(only_if_enabled=True)
+                self.last_liteapp_config = liteapp_res
+                l_status = liteapp_res.get("status")
+                if l_status == "patched":
+                    print(f"[Proxy] {liteapp_res.get('message')}", flush=True)
+                elif l_status in ("deferred", "tcc_blocked"):
+                    print(f"[Proxy] {liteapp_res.get('message')}", flush=True)
+
+                need_cache_watch = (c_status == "deferred")
+                need_liteapp_watch = (l_status == "deferred")
+                if need_cache_watch or need_liteapp_watch:
                     def _watch_wechat_exit_and_clean_cache():
                         for _ in range(300):
                             if self._cache_watch_stop.wait(2.0):
                                 return
                             if not is_wechat_running():
-                                try:
-                                    res2 = prepare_channels_liteapp_cache()
-                                    self.last_cache_cleanup = res2
-                                    print(f"[Proxy] 微信退出后缓存处理完成: {res2.get('status')} - {res2.get('message')}", flush=True)
-                                except Exception as ex2:
-                                    print(f"[Proxy] 微信退出后清缓存异常: {ex2}", flush=True)
+                                if need_cache_watch:
+                                    try:
+                                        res2 = prepare_channels_liteapp_cache()
+                                        self.last_cache_cleanup = res2
+                                        print(f"[Proxy] 微信退出后缓存处理完成: {res2.get('status')} - {res2.get('message')}", flush=True)
+                                    except Exception as ex2:
+                                        print(f"[Proxy] 微信退出后清缓存异常: {ex2}", flush=True)
+                                if need_liteapp_watch:
+                                    try:
+                                        lres2 = patch_channels_liteapp_config(only_if_enabled=True)
+                                        self.last_liteapp_config = lres2
+                                        print(f"[Proxy] 微信退出后 LiteApp 灰度处理完成: {lres2.get('status')} - {lres2.get('message')}", flush=True)
+                                    except Exception as ex3:
+                                        print(f"[Proxy] 微信退出后 LiteApp 灰度处理异常: {ex3}", flush=True)
                                 return
                     self._cache_watch_thread = threading.Thread(
                         target=_watch_wechat_exit_and_clean_cache,
                         daemon=True,
                     )
                     self._cache_watch_thread.start()
-                elif c_status == "tcc_blocked":
-                    print(f"[Proxy] {cache_res.get('message')}", flush=True)
             except Exception as cache_ex:
-                print(f"[Proxy] 自动清缓存跳过: {cache_ex}", flush=True)
+                print(f"[Proxy] 自动清缓存/LiteApp 自检跳过: {cache_ex}", flush=True)
 
             # 0. 准备证书与目录
             ensure_ca_certificates()
@@ -2782,6 +3062,7 @@ class ProxyManager:
 
             # 2. 智能探测本机是否运行着 VPN / 科学上网代理客户端
             upstream_proxy = detect_upstream_proxy()
+            self.upstream_proxy = upstream_proxy
             if upstream_proxy:
                 print(f"[Proxy] 🚀 自动探测到本机正在运行的 VPN 代理 ({upstream_proxy})，"
                       f"已启用链式上游转发 (Upstream Chaining)，实现 VPN 与同步助手无缝并存！")
@@ -2804,7 +3085,6 @@ class ProxyManager:
                 ]
             if upstream_proxy:
                 cmd.extend(["--upstream", upstream_proxy])
-
             
             popen_kwargs = {
                 "stdout": subprocess.PIPE,

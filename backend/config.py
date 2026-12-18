@@ -16,7 +16,7 @@ from pathlib import Path
 from backend.runtime import app_dir
 
 # ── 版本号 ────────────────────────────────────────────────
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 
 # ── 路径配置 ──────────────────────────────────────────────
 if getattr(sys, 'frozen', False):
@@ -62,6 +62,8 @@ DEFAULT_SETTINGS = {
     "rss_start_minute": 0,
     "rss_end_hour": 24,
     "rss_end_minute": 0,
+    "rss_interval_schedules_enabled": False,
+    "rss_interval_schedules": [],
     "rss_upload_enabled": False,
     "rss_upload_url": "",
     # RSS 输出：单次条数上限（0 = 不限制，保持桌面版原有行为）、缓存秒数、
@@ -74,6 +76,12 @@ DEFAULT_SETTINGS = {
     "rss_avatar_from_article": True,
     "admin_password": os.environ.get("ADMIN_PASSWORD", ""),
     "weread_platform_url": WEREAD_PLATFORM_URL,
+    "channels_filename_template": "",
+    "channels_download_concurrency": 2,
+    "channels_download_retries": 3,
+    "channels_browse_capture": True,
+    "media_use_folders": False,
+    "save_media_text": False,
     # ── 数据库配置 ──────────────────────────────────────────
     "db_type": os.environ.get("DB_TYPE", "sqlite"),  # "sqlite", "mysql", "json"
     "db_sqlite_path": os.environ.get("DB_SQLITE_PATH", str(DATA_DIR / "wechat_tools.db")),
@@ -406,8 +414,9 @@ def normalize_wechat_url(url: str) -> str:
 
     import html
     from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+    from backend.wechat_url import normalize_wechat_short_url
 
-    url = html.unescape(url).strip()
+    url = normalize_wechat_short_url(html.unescape(url).strip())
     if url.startswith("//"):
         url = "https:" + url
     elif not url.startswith("http://") and not url.startswith("https://"):
